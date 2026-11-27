@@ -21,8 +21,9 @@
   for(const id of ['role','mode','signaling','policy','duration','ice'])$(id).addEventListener('change',saveSettings);
   saveSettings();
   let call=null,stream=null,client=null,stopped=true,signalTimer=null,sampleTimer=null,limitTimer=null;
-  let active=null,sessionId=null,started=0,sampleBusy=false,signalCursor=0,lifecycleEnded=false,leaseUntil=Infinity;
+  let active=null,sessionId=null,sampleBusy=false,signalCursor=0,lifecycleEnded=false,leaseUntil=Infinity,approvalUntil=Infinity;
   let automaticEvidenceAttempted=false,stopPromise=null,ownedReleased=false,starting=false,joinPending=null;
+  let startupAttempt=null,startupOrigin=0;
   const inbox=[]; // Preserve messages if media recovery is still generating its offer.
   const remoteStream=new MediaStream();
   $('remote').srcObject=remoteStream;
@@ -31,6 +32,34 @@
     getFingerprint:async()=>{if(!call?.evidenceSessionId)return null;try{return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(call.evidenceSessionId))),b=>b.toString(16).padStart(2,'0')).join('');}catch(_){return null;}},
     getStreams:()=>[stream,remoteStream]});
   const status=text=>{$('status').textContent=text;};
+  function startupFailure(error) {
+    const names={NotAllowedError:['media_permission_denied','Allow camera/microphone for this site, then choose New Call.'],NotFoundError:['media_device_missing','Connect a camera and microphone, then choose New Call.'],NotReadableError:['media_device_busy','Close other apps using the camera or microphone, then choose New Call.'],OverconstrainedError:['media_constraints_unavailable','Check camera support for the requested media settings, then choose New Call.'],AbortError:['signaling_timeout','Signaling timed out. Check the approved service and connection, then choose New Call.']};
+    if(names[error?.name])return names[error.name];
+    if(error?.status===403)return ['access_rejected','Private access was rejected. Restore this service’s current private launcher before retrying.'];
+    if(error?.status===409)return ['peer_or_session_conflict','This role is already in use or the shared session changed. End both peers and close duplicate tabs, then choose New Call.'];
+    if(error?.message==='secure_context_required')return ['secure_context_required','Open the approved HTTPS site or localhost; never bypass a certificate warning.'];
+    if(error?.message==='media_api_unavailable')return ['browser_api_unavailable','This browser cannot access the required WebRTC/media APIs. Use a supported current browser on HTTPS or localhost.'];
+    if(error?.message==='cleanup_pending')return ['previous_session_cleanup_pending','Previous-session cleanup is pending. Check signaling connectivity before starting another call.'];
+    if(error?.message==='operator_cancelled')return ['operator_cancelled','The operator ended startup before a call was established. Choose New Call when ready.'];
+    if(error?.message==='approved_time_limit')return ['approved_time_limit','The approved time from Start expired. Choose New Call only after preparing a fresh approved attempt.'];
+    return ['startup_unavailable','Check camera/microphone permission and signaling connectivity. End duplicate peer tabs and choose New Call.'];
+  }
+  function failedStart(error) {
+    const [cause,action]=startupFailure(error);
+    startupAttempt={...startupAttempt,outcome:cause==='operator_cancelled'?'cancelled_start':'failed_start',failure_category:cause,finished_utc:new Date().toISOString(),elapsed_until_failure_ms:Math.max(0,performance.now()-startupOrigin),call_establishment_success:false,physical_egress_verified:false};
+    $('export').disabled=false;
+    try{download(startupAttempt,'failed-call-start-'+startupAttempt.role+'-'+startupAttempt.started_utc.replace(/[^0-9TZ-]/g,'-')+'.json');}catch(_){}
+    status('Call could not start. '+action+' A sanitized failed-start record is available from Download sanitized observations.');
+  }
+  function armDurationLimit() {
+    clearTimeout(limitTimer);
+    if(lifecycleEnded)return;
+    limitTimer=setTimeout(()=>{
+      if(lifecycleEnded)return;
+      call?.event('approved_time_limit_reached');
+      void stop('approved_time_limit');
+    },Math.max(0,Math.min(approvalUntil,leaseUntil)-performance.now()));
+  }
   if(simpleDemo)$('accessStatus').textContent=token?'Private access loaded for this tab':'Open the private launcher to load access';
   const showEvent=()=>{
     if(call?.negotiationBlocked)$('restart').disabled=true;
@@ -147,7 +176,7 @@
     if(stopped || sampleBusy)return;
     sampleBusy=true;
     try {
-      if(performance.now()-started>=active.duration*1000) {call.event('approved_time_limit_reached');await stop();return;}
+      if(performance.now()>=Math.min(approvalUntil,leaseUntil)) {call.event('approved_time_limit_reached');await stop('approved_time_limit');return;}
       const sample=await call.sample();
       if(sample && !stopped){renderSample(sample);$('metrics').textContent=JSON.stringify({latest:sample,progress:call.export().progress},null,2);if(sample.policy_input_status==='stale')renderPolicy();void jury?.update(call,sample);}
       else if(!stopped)jury?.unavailable();
@@ -159,7 +188,7 @@
     $('continuity').textContent='Session ended; recorded counters and gaps are historical observations.';
     $('transport').textContent='Session ended · see last recorded transport in technical details';
   }
-  async function stop() {
+  async function stop(reason='operator_cancelled') {
     if(stopPromise)return stopPromise;
     stopPromise=(async()=>{
     stopped=true;lifecycleEnded=true;inbox.length=0;clearTimeout(signalTimer);clearTimeout(sampleTimer);clearTimeout(limitTimer);
@@ -176,10 +205,11 @@
     if(joinPending)try{await joinPending;}catch(_){}
     const released=await releaseOwned();
     await downloadEvidenceAtEnd();
+    if(!call && startupAttempt?.outcome==='pending')failedStart(new Error(reason==='approved_time_limit'?'approved_time_limit':'operator_cancelled'));
     for(const id of ['stop','restart','retry','receive','applyPolicy','privatePath'])$(id).disabled=true;
-    $('export').disabled=!call;
+    $('export').disabled=!call && !startupAttempt;
     $('newCall').disabled=false;
-    status(released?'Call ended. Evidence download requested; use Technical Details → Download sanitized observations if no file appeared. Choose New Call on both laptops; cameras remain off until Start Call.':'Call ended locally. Broker cleanup is pending; New Call will retry it. Cameras and microphones are off.');
+    status((reason==='approved_time_limit'?'Approved time from Start expired. ':'')+(released?'Call ended. Evidence download requested; use Technical Details → Download sanitized observations if no file appeared. Choose New Call on both laptops; cameras remain off until Start Call.':'Call ended locally. Broker cleanup is pending; New Call will retry it. Cameras and microphones are off.'));
     showEvent();
     })();return stopPromise;
   }
@@ -205,52 +235,65 @@
     active={role:$('role').value,mode:$('mode').value,signaling:$('signaling').value,policy:$('policy').checked,duration:configured.duration};
     if((active.signaling==='broker' || (active.policy && active.role==='A')) && !token){status('No local access token. Open this server’s private URL; manual signaling without policy reading can run without a token.');return;}
     starting=true;$('start').disabled=true;$('stop').disabled=false;$('configuration').disabled=true;$('configuration').hidden=true;
+    startupOrigin=performance.now();startupAttempt={schema:1,kind:'call_start_attempt',role:active.role,mode:active.mode,signaling:active.signaling,started_utc:new Date().toISOString(),stage:'readiness',outcome:'pending'};
+    // The approved attempt budget includes signaling and permission waits.
+    // Native getUserMedia prompts are not abortable; late tracks are stopped
+    // before playback/peer creation by the lifecycle/deadline checks below.
+    approvalUntil=startupOrigin+configured.duration*1000;
+    armDurationLimit();
     $('condition').textContent=(active.mode==='baseline' ? 'Ordinary WebRTC baseline' : 'SmartConnect-assisted ICE recovery only')+' · Peer '+active.role+' · Physical interface unverified.';
     try {
+      if(globalThis.isSecureContext===false)throw new Error('secure_context_required');
+      if(typeof navigator.mediaDevices?.getUserMedia!=='function' || typeof RTCPeerConnection!=='function')throw new Error('media_api_unavailable');
       saveSettings();
       if(active.signaling==='broker' && !await releaseOwned())throw new Error('cleanup_pending');
       if(lifecycleEnded)throw new Error('session_ended');
       client=tabStore.get('client') || crypto.randomUUID();tabStore.set('client',client);
       if(active.signaling==='broker') {
+        startupAttempt.stage='signaling_join';
         joinPending=api('/join','POST',peerData()).then(joined=>{
           if(typeof joined.session_id!=='string' || !joined.session_id)throw new Error('session_unavailable');
           sessionId=joined.session_id;ownedReleased=false;tabStore.set('owned',JSON.stringify(peerData()));
           if(!Number.isFinite(joined.absolute_expires_in_seconds) || joined.absolute_expires_in_seconds<=0 || joined.absolute_expires_in_seconds>360)throw new Error('session_lease_unavailable');
           leaseUntil=performance.now()+joined.absolute_expires_in_seconds*1000;
+          armDurationLimit();
         });
         try{await joinPending;}finally{joinPending=null;}
       }
       if(lifecycleEnded)throw new Error('session_ended');
+      if(performance.now()>=Math.min(approvalUntil,leaseUntil))throw new Error('approved_time_limit');
+      startupAttempt.stage='media_permission';
       stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:360},frameRate:{ideal:15,max:15}},audio:true});
       if(lifecycleEnded)throw new Error('session_ended');
-      active.duration=Math.min(active.duration,(leaseUntil-performance.now())/1000);
-      if(active.duration<=0)throw new Error('session_lease_expired');
-      $('condition').textContent+=' · session limit '+Math.floor(active.duration)+' s';
-      $('local').srcObject=stream;stopped=false;started=performance.now();
-      call=new SmartConnectContinuity.Call({role:active.role,mode:active.mode,sessionId,evidenceSessionId:sessionId || crypto.randomUUID(),policyRecoveryEnabled:active.policy,pcFactory:config=>new RTCPeerConnection(config),send,
+      active.duration=(Math.min(approvalUntil,leaseUntil)-performance.now())/1000;
+      if(active.duration<=0)throw new Error('approved_time_limit');
+      $('condition').textContent+=' · remaining attempt limit '+Math.floor(active.duration)+' s';
+      $('local').srcObject=stream;stopped=false;
+      call=new SmartConnectContinuity.Call({role:active.role,mode:active.mode,sessionId,evidenceSessionId:sessionId || crypto.randomUUID(),policyRecoveryEnabled:active.policy,pcFactory:config=>new RTCPeerConnection(config),clock:()=>performance.now(),send,
         onEvent:e=>{showEvent();jury?.event(e);if(e.kind==='recovery_requested')$('recoveryCause').textContent=({policy_change:'SmartConnect policy change',ice_failed:'ICE failure',ice_disconnected:'ICE disconnected',video_stalled:'Video frame progress stalled',manual:'Operator request'})[e.cause] || 'Unavailable';if(e.kind==='recovery_requested')status(active.signaling==='manual' ? 'Recovery offer requested. MANUAL signaling: exchange the NEW offer/answer between laptops; automatic end-to-end recovery is unavailable.' : 'ICE recovery requested. Verify signaling delivery and actual media counters.');if(['signaling_failure','recovery_limit_reached','initial_offer_limit_reached'].includes(e.kind))status(call.negotiationBlocked?'Negotiation could not roll back safely. Automatic attempts stopped; end this session explicitly.':'Recovery/signaling needs attention. Bounded attempts retain the same peer connection; inspect sanitized events.');if(e.kind==='negotiation_blocked')status('Negotiation could not roll back safely. Automatic attempts stopped; end this session explicitly.');},
         onTrack:event=>{if(!remoteStream.getTracks().includes(event.track))remoteStream.addTrack(event.track);jury?.attachAudio();$('remote').play().catch(()=>status('Remote playback needs a user gesture: press Play remote audio/video.'));}});
       jury?.attachAudio();
       $('stop').disabled=false;$('receive').disabled=false;$('export').disabled=false;$('privatePath').disabled=false;
       $('restart').disabled=active.mode!=='smartconnect' || active.role!=='A';
       $('applyPolicy').disabled=active.signaling!=='manual' || active.role!=='A';
-      limitTimer=setTimeout(()=>{if(!stopped){call.event('approved_time_limit_reached');void stop();}},active.duration*1000);
-      const ready=await call.start(stream,configured.rtc,{approved:true});
+      armDurationLimit();
+      startupAttempt.stage='initial_negotiation';
+      const ready=await call.start(stream,configured.rtc,{approved:true,startActionUTC:startupAttempt.started_utc,startActionAt:startupOrigin});
       if(stopped)return;
       status(ready===false ? (call.negotiationBlocked ? 'Negotiation could not roll back safely. Automatic attempts stopped; end this session explicitly.' : 'Initial signaling failed. Bounded retries retain the same peer connection; inspect events or end explicitly. No continuity is claimed.') : 'Approved peer started. Awaiting signaling/media; no Wi-Fi/cellular path or continuity has been verified.');
       if(active.signaling==='broker' || (active.policy && active.role==='A'))void polling();
       void sampling();showEvent();
-    } catch (_) {
+    } catch (error) {
       stopped=true;lifecycleEnded=true;clearTimeout(signalTimer);clearTimeout(sampleTimer);clearTimeout(limitTimer);if(call)call.close();if(stream)for(const t of stream.getTracks())t.stop();
       $('local').srcObject=null;$('remote').srcObject=null;
       for(const id of ['stop','restart','retry','receive','applyPolicy','privatePath'])$(id).disabled=true;
       if(stopPromise){await stopPromise;return;}
       if(active.signaling==='broker')await releaseOwned();
-      status('Call could not start. Check camera/microphone permission and staging connectivity. If this peer is open in another tab, end it there. Choose New Call to retry; no automatic restart.');
+      failedStart(error);
       await jury?.finish();$('newCall').disabled=false;
     }finally{starting=false;}
   });
-  $('stop').addEventListener('click',stop);
+  $('stop').addEventListener('click',()=>stop());
   $('restart').addEventListener('click',()=>{if(call)void call.requestRestart('manual');});
   $('retry').addEventListener('click',()=>{if(call)void call.retrySignal();});
   $('receive').addEventListener('click',async()=>{
@@ -286,7 +329,7 @@
     // Browsers may block automatic downloads; the explicit export stays enabled.
     try{download(call.export(),evidenceFilename());}catch(_){/* Explicit export remains available. */}
   }
-  $('export').addEventListener('click',()=>{if(call)download(call.export(),evidenceFilename());});
+  $('export').addEventListener('click',()=>{if(['failed_start','cancelled_start'].includes(startupAttempt?.outcome))download(startupAttempt,'failed-call-start-'+startupAttempt.role+'.json');else if(call)download(call.export(),evidenceFilename());});
   $('privatePath').addEventListener('click',async()=>{
     if(!call || stopped)return;
     try {download(await call.privatePathSnapshot(),'PRIVATE-selected-media-path.json');status('Private candidate snapshot saved. Match it to fresh interface evidence using the offline verifier; this does not prove packet egress or handover.');}

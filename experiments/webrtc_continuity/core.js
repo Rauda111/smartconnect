@@ -43,7 +43,7 @@
   }
 
   class Metrics {
-    constructor() { this.pair=null; this.generation=0; this.streams=null; this.progress=new Progress(); }
+    constructor() { this.pair=null; this.generation=0; this.streams=null; this.streamGeneration=0; this.progress=new Progress(); }
     ingest(report, now) {
       const rows=[...report.values()];
       const inbound=rows.filter(r=>r.type==='inbound-rtp' && !r.isRemote);
@@ -53,6 +53,7 @@
       if (this.streams!==null && identity!==this.streams) {
         this.progress.close(now); this.progress.values.clear();
       }
+      if(identity!==this.streams)this.streamGeneration++;
       this.streams=identity;
       const transport=rows.find(r=>r.type==='transport' && r.selectedCandidatePairId);
       const pair=transport ? report.get(transport.selectedCandidatePairId) : null;
@@ -65,6 +66,7 @@
       this.progress.update('audio_received_packet_progress',a,now);
       return {
         elapsed_ms:now, candidate_pair_generation:pair ? this.generation : null,
+        inbound_stream_generation:this.streamGeneration,inbound_audio_streams:audio.length,inbound_video_streams:video.length,
         local_candidate_type:local ? enumValue(local.candidateType,['host','srflx','prflx','relay']) : 'unknown',
         remote_candidate_type:remote ? enumValue(remote.candidateType,['host','srflx','prflx','relay']) : 'unknown',
         protocol:local ? enumValue(local.protocol,['udp','tcp']) : 'unknown',
@@ -109,12 +111,18 @@
       this.pending=null;this.lastSignal=null;this.lastSignalAttempt=-Infinity;this.recommended=null;this.policyWindow=0;
       this.remoteTracks=[];this.remotePreserved=true;
       this.lastVideoFrames=null;this.lastVideoProgress=null;this.stallReported=false;this.disconnectedSince=null;
+      this.recoveryDispositions=new Set();
     }
     event(kind,fields={}) { const e={elapsed_ms:this.clock()-this.origin,kind,...fields};this.events.push(e);this.onEvent(e); }
-    async start(stream,configuration,{approved=false}={}) {
+    async start(stream,configuration,{approved=false,startActionUTC=null,startActionAt=null}={}) {
       if (!approved) throw new Error('approval_required');
       if (this.pc || this.closed) throw new Error('explicit_new_session_required');
       this.origin=this.clock();this.startedUTC=new Date().toISOString();this.stream=stream;this.originalTracks=[...stream.getTracks()];
+      // Permission/signaling work precedes the Call clock. Preserve that offset
+      // without exporting device IDs, raw exceptions, or private transport data.
+      const stamp=typeof startActionUTC==='string' && startActionUTC.length<=40 ? Date.parse(startActionUTC) : NaN;
+      this.startup=finite(stamp) && finite(startActionAt) && startActionAt<=this.origin ?
+        {start_action_utc:new Date(stamp).toISOString(),start_action_to_call_origin_ms:this.origin-startActionAt}:null;
       if (!this.originalTracks.length) throw new Error('media_required');
       this.pc=this.pcFactory(configuration);this.originalPC=this.pc;
       for (const track of this.originalTracks) {
@@ -265,15 +273,26 @@
     }
     async requestRestart(cause) {
       if(!['policy_change','ice_failed','ice_disconnected','video_stalled','manual'].includes(cause)) return false;
-      if(cause==='policy_change' && (!this.policyRecoveryEnabled || this.policyStatus!=='fresh' || this.clock()>this.policyValidUntil || !['wifi','cellular'].includes(this.recommended)))return false;
-      if(this.mode!=='smartconnect' || this.role!=='A' || !this.pc || this.closed || this.negotiationBlocked || this.revision===0) return false;
+      if(!this.pc || this.closed)return false;
+      const disposition=(kind,reason)=>{
+        // Sample polling may retry one queued cause many times. Keep a bounded
+        // categorical record per negotiation/attempt state rather than flooding.
+        const key=[kind,cause,reason,this.revision,this.restarts].join('|');
+        if(!this.recoveryDispositions.has(key)){this.recoveryDispositions.add(key);this.event(kind,{cause,reason,attempts_used:this.restarts});}
+        return false;
+      };
+      if(cause==='policy_change' && (!this.policyRecoveryEnabled || this.policyStatus!=='fresh' || this.clock()>this.policyValidUntil || !['wifi','cellular'].includes(this.recommended)))return disposition('recovery_suppressed',this.policyRecoveryEnabled?'policy_unavailable':'policy_recovery_disabled');
+      if(this.mode!=='smartconnect')return disposition('recovery_suppressed','baseline_mode');
+      if(this.role!=='A')return disposition('recovery_suppressed','answerer_role');
+      if(this.negotiationBlocked || this.revision===0)return disposition('recovery_suppressed',this.negotiationBlocked?'negotiation_blocked':'initial_negotiation_pending');
       if(this.restarts>=3) {this.pending=null;this.event('recovery_limit_reached');return false;}
       if(this.busy || this.pc.signalingState!=='stable' || this.clock()-this.lastRestart<10000) {
         // A recommendation must not overwrite an already queued failure or operator request.
         if(cause!=='policy_change' || !this.pending || this.pending==='policy_change') {
           this.pending=cause;this.pendingRecommendation=cause==='policy_change'?this.recommended:null;
+          return disposition('recovery_queued',this.busy?'coordinator_busy':this.pc.signalingState!=='stable'?'negotiation_pending':'cooldown');
         }
-        return false;
+        return disposition('recovery_suppressed','higher_priority_pending');
       }
       this.pending=null;this.lastRestart=this.clock();this.restarts++;
       this.event('recovery_requested',{cause,attempt:this.restarts,interface_control:'not_available'});
@@ -385,7 +404,7 @@
       this.event('session_explicitly_ended');
     }
     export() {
-      return {schema:1,mode:this.mode,role:this.role,started_utc:this.startedUTC || null,experimental:true,physical_egress_verified:false,
+      return {schema:1,mode:this.mode,role:this.role,started_utc:this.startedUTC || null,startup:this.startup?{...this.startup}:null,experimental:true,physical_egress_verified:false,
         interface_control:'unavailable_in_browser',sample_resolution_ms:500,
         gap_definition:'Intervals since last observed counter progress; not handover latency or exact frame/audio loss.',
         events:this.events.map(x=>({...x})),samples:this.samples.map(x=>({...x})),

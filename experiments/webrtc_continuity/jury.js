@@ -30,7 +30,7 @@
       if(item.addresses.some(a=>ip(a)?.address===selected.address))matches.push(item);
     }
     if(matches.length!==1)return fail(matches.length?'ambiguous_interface_match':'no_active_interface_match');
-    const found=matches[0],network=role==='A'?(found.id==='en0'?'wifi':found.id==='en6'?'cellular':'unknown'):['wifi','ethernet','cellular'].includes(found.network)?found.network:'unknown';
+    const found=matches[0],network=['wifi','ethernet','cellular'].includes(found.network)?found.network:'unknown';
     return {...base,status:'candidate_interface_match',interface:found.id,network,reason:'exact_host_address_match',inventory_captured_at:new Date(stamp).toISOString()};
   }
   function recommendationLabel(role){return role==='B'?'REMOTE MAC RECOMMENDATION':'RECOMMENDED NETWORK · THIS MAC';}
@@ -55,7 +55,7 @@
     const stamp=Date.parse(inventory.captured_at);
     if(!finite(stamp) || now-stamp< -2000)return invalid;
     const interfaces=inventory.interfaces.filter(item=>item && item.active===true && (role==='A'?/^en\d+$/:/^adapter-\d+$/).test(item.id||''))
-      .map(item=>({id:item.id,network:role==='A'?(item.id==='en0'?'wifi':item.id==='en6'?'cellular':'unknown'):['wifi','ethernet','cellular'].includes(item.network)?item.network:'unknown'}));
+      .map(item=>({id:item.id,network:['wifi','ethernet','cellular'].includes(item.network)?item.network:'unknown'}));
     return {status:now-stamp<=30000?'fresh':'stale',age_seconds:Math.max(0,(now-stamp)/1000),interfaces};
   }
   function create({document:doc,getRole,getEvidence,getStreams,getFingerprint=async()=>null}){
@@ -64,17 +64,17 @@
     const matches=[],readiness={inventory_linked:false};let recorder=null,hasSample=false,completed=null,lastAssociation=null;
     const put=(id,value)=>{$(id).textContent=value;};
     const announce=text=>put('juryNotice',text);
-    function labels(){const b=getRole()==='B';put('juryPeer',b?'WINDOWS · PEER B':'MACBOOK · PEER A');put('juryRecommendationTitle',recommendationLabel(getRole()));put('juryMeasurementsTitle',b?'REMOTE MAC QUALITY · en0 / en6':'LOCAL MAC QUALITY · en0 / en6');put('juryLocalPathTitle',b?'WINDOWS LOCAL CANDIDATE ASSOCIATION':'MAC LOCAL CANDIDATE ASSOCIATION');if(simpleDemo){put('juryWifiTitle',b?'REMOTE MAC WI-FI · en0':'WI-FI · MAC en0');put('juryCellularTitle',b?'REMOTE MAC CELLULAR USB · en6':'CELLULAR USB · MAC en6');}}
+    function labels(){const b=getRole()==='B';put('juryPeer',b?'WINDOWS · PEER B':'MACBOOK · PEER A');put('juryRecommendationTitle',recommendationLabel(getRole()));put('juryMeasurementsTitle',b?'REMOTE MAC QUALITY':'LOCAL MAC QUALITY');put('juryLocalPathTitle',b?'WINDOWS LOCAL CANDIDATE ASSOCIATION':'MAC LOCAL CANDIDATE ASSOCIATION');if(simpleDemo){put('juryWifiTitle',b?'REMOTE MAC WI-FI':'WI-FI · MAC');put('juryCellularTitle',b?'REMOTE MAC CELLULAR USB':'CELLULAR USB · MAC');}}
     function availability(measurements=null){
       if(!simpleDemo)return;
       if(completed)return;
       const os=inventoryStatus(inventory,getRole());
-      for(const [network,iface,prefix] of [['wifi','en0','juryWifi'],['cellular','en6','juryCellular']]){
+      for(const [network,prefix] of [['wifi','juryWifi'],['cellular','juryCellular']]){
         const m=measurements?.[network];let text='NOT MEASURED',quality='Waiting for approved measurements';
         if(ended){text='SESSION ENDED';quality='Last measurements are in Technical Details';}
         else if(m){text=({reachable:'RESPONDING · ICMP',no_reply:'NO PROBE REPLIES',error:'MEASUREMENT UNAVAILABLE'}[m.status]||'UNVERIFIED');quality=number(m.latency_ms)+' ms RTT · '+number(m.loss_percent)+'% loss';}
         else if(getRole()==='A'&&os.status==='fresh'){
-          const adapter=inventory.interfaces.find(i=>i && i.id===iface);
+          const adapters=inventory.interfaces.filter(i=>i && i.network===network);const adapter=adapters.length===1?adapters[0]:null;
           text=adapter?.active===true?'AVAILABLE · OS REPORTED':adapter?.active===false?'INACTIVE · OS REPORTED':'NOT REPORTED';
         }
         put(prefix+'Availability',text);put(prefix+'Quality',quality);
